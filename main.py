@@ -1,5 +1,7 @@
 from playwright.sync_api import sync_playwright
 from variables import USERID, PASSWORD
+from pathlib import Path
+import os
 import socket
 import threading
 
@@ -11,6 +13,15 @@ latest_result = None
 lock = threading.Lock()
 
 TIMEOUT = 5
+
+BASE_DIR = Path(__file__).resolve().parent
+COOKIE_FILE = BASE_DIR / "cookies.txt"
+USER_DATA_DIR = BASE_DIR / "chrome-data"
+
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+)
 
 
 login_url = "https://portal.psut.edu.jo/"
@@ -38,11 +49,11 @@ tableRowCount = "ContentPlaceHolder1_gvRegistrationCoursesSchedule tr"
 mon_wed = 3 
 stt = 2
 
-coursesIWant = ['31254']
+coursesIWant = ['31311', '12348', '12343']
 coursesIFollow = []
 
 
-sections = ['2']
+sections = ['2', '1', '1']
 sectionsIFollow = []
 
 
@@ -95,10 +106,112 @@ def start_request_server():
         conn, _ = s.accept()
         handle_bot(conn)
 
-threading.Thread(
+
+def start_request_thread():
+    threading.Thread(
         target=start_request_server,
         daemon=True
-).start()
+    ).start()
+
+
+def should_run_headless() -> bool:
+    configured = os.getenv("PSUT_HEADLESS")
+    if configured is not None:
+        return configured.strip().lower() in {"1", "true", "yes", "y"}
+
+    return not bool(os.getenv("DISPLAY"))
+
+
+def parse_bool(value: str) -> bool:
+    return value.strip().lower() == "true"
+
+
+def load_cookie_file():
+    if not COOKIE_FILE.exists():
+        return []
+
+    cookies = []
+    for line_number, raw_line in enumerate(COOKIE_FILE.read_text().splitlines(), start=1):
+        line = raw_line.strip()
+        http_only = False
+
+        if not line or line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+
+        if line.startswith("#HttpOnly_"):
+            http_only = True
+            line = line.removeprefix("#HttpOnly_")
+
+        parts = line.split("\t")
+        if len(parts) != 7:
+            notifyBot(f"skipping malformed cookie line {line_number} in {COOKIE_FILE.name}")
+            continue
+
+        domain, _, path, secure, expires, name, value = parts
+        cookie = {
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": path or "/",
+            "httpOnly": http_only,
+            "secure": parse_bool(secure),
+            "sameSite": "Lax",
+        }
+
+        try:
+            expires_at = int(expires)
+        except ValueError:
+            expires_at = 0
+
+        if expires_at > 0:
+            cookie["expires"] = expires_at
+
+        cookies.append(cookie)
+
+    return cookies
+
+
+def new_portal_context(playwright):
+    context = playwright.chromium.launch_persistent_context(
+        user_data_dir=USER_DATA_DIR,
+        headless=should_run_headless(),
+        viewport={"width": 1366, "height": 768},
+        screen={"width": 1366, "height": 768},
+        locale="en-US",
+        timezone_id="Asia/Amman",
+        user_agent=BROWSER_USER_AGENT,
+        java_script_enabled=True,
+        ignore_https_errors=False,
+        args=[
+            "--disable-blink-features=AutomationControlled",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--password-store=basic",
+            "--use-mock-keychain",
+        ],
+    )
+
+    context.add_init_script(
+        """
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+        Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+        const originalQuery = window.navigator.permissions.query.bind(window.navigator.permissions);
+        window.navigator.permissions.query = (parameters) => (
+            parameters.name === 'notifications'
+                ? Promise.resolve({ state: Notification.permission })
+                : originalQuery(parameters)
+        );
+        """
+    )
+
+    cookies = load_cookie_file()
+    if cookies:
+        context.add_cookies(cookies)
+
+    return context
+
 
 def login(loginPage):
     loginPage.fill('input[id="UserID"]', USERID)
@@ -129,7 +242,7 @@ def searchForCourse(page, course_id) -> bool:
 
 
 def search(page):
-    for course in coursesIWant:
+    for i, course in enumerate(coursesIWant):
         if not searchForCourse(page, course):
             continue
 
@@ -157,10 +270,10 @@ def search(page):
                 response_event.set()
 
             add_btn = page.locator(f"a#{add_course_btn.format(number=i)}")
-            if add_btn.count():
+            if add_btn.count() and sec == sections[i]:
                 notifyBot(f"registered for course with course id {course}")
                 add_btn.click()
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(1000)
 
                 coursesIWant.remove(course)
                 break
@@ -195,19 +308,19 @@ def search(page):
     page.reload(wait_until="domcontentloaded")
 
 
-
 def main():
+    start_request_thread()
     notifyBot("Started")
     with sync_playwright() as p:
         while True:
-            browser = None
+            context = None
             try:
-                browser = p.chromium.launch(headless=True)
-                context = browser.new_context()
+                context = new_portal_context(p)
                 page = context.new_page()
 
                 page.goto(login_url)
                 page = login(page)
+                page.wait_for_timeout(3000)
 
                 lang_btn = page.locator("#lbtnLanguage")
                 if lang_btn.count():
@@ -223,11 +336,11 @@ def main():
 
             finally:
                 try:
-                    if browser:
-                        browser.close()
+                    if context:
+                        context.close()
                 except:
                     pass
 
 
-main()
-
+if __name__ == "__main__":
+    main()
